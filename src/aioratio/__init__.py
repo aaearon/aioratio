@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from ._session import SessionLike
 from .client import RatioClient
 from .const import __version__
 from .exceptions import (
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "RatioClient",
+    "SessionLike",
     "RatioError",
     "RatioAuthError",
     "RatioApiError",

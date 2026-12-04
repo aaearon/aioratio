@@ -21,6 +21,7 @@ from typing import Any
 import aiohttp
 
 from . import srp as _srp
+from ._session import SessionLike
 from .const import COGNITO_CLIENT_ID, COGNITO_REGION, COGNITO_USER_POOL_ID
 from .exceptions import (
     RatioApiError,
@@ -56,7 +57,7 @@ class CognitoSrpAuth:
         email: str | None,
         password: str | None,
         token_store: TokenStore,
-        session: aiohttp.ClientSession | None,
+        session: SessionLike | None,
         client_id: str = COGNITO_CLIENT_ID,
         user_pool_id: str = COGNITO_USER_POOL_ID,
         region: str = COGNITO_REGION,

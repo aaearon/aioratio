@@ -18,6 +18,7 @@ from urllib.parse import quote as _url_quote
 
 import aiohttp
 
+from ._session import SessionLike
 from ._transport import _CloudTransport
 from .auth import CognitoSrpAuth
 from .const import (
@@ -127,7 +128,7 @@ class RatioClient:
         email: str | None = None,
         password: str | None = None,
         token_store: TokenStore | None = None,
-        session: aiohttp.ClientSession | None = None,
+        session: SessionLike | None = None,
         client_id: str = COGNITO_CLIENT_ID,
         user_pool_id: str = COGNITO_USER_POOL_ID,
         region: str = COGNITO_REGION,
@@ -144,7 +145,7 @@ class RatioClient:
         self._timeout = timeout
 
         self._supplied_session = session is not None
-        self._session: aiohttp.ClientSession | None = session
+        self._session: SessionLike | None = session
         self._auth: CognitoSrpAuth | None = None
         self._transport: _CloudTransport | None = None
         self._closed = False
@@ -157,7 +158,7 @@ class RatioClient:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def _init_components(self, session: aiohttp.ClientSession) -> None:
+    def _init_components(self, session: SessionLike) -> None:
         self._auth = CognitoSrpAuth(
             email=self._email,
             password=self._password,
@@ -175,10 +176,12 @@ class RatioClient:
             timeout=self._timeout,
         )
 
-    def _ensure_session(self) -> aiohttp.ClientSession:
+    def _ensure_session(self) -> SessionLike:
         if self._session is None:
-            self._session = aiohttp.ClientSession()
-            self._init_components(self._session)
+            session = aiohttp.ClientSession()
+            self._session = session
+            self._init_components(session)
+            return session
         return self._session
 
     @property
