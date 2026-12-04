@@ -14,7 +14,7 @@ import pytest
 from aiohttp import web
 
 from aioratio.auth import CognitoSrpAuth
-from aioratio.client import RatioClient
+from aioratio.client import RatioClient, _q
 from aioratio.exceptions import (
     RatioApiError,
     RatioAuthError,
@@ -783,6 +783,37 @@ async def test_url_encoding_special_chars(client_with_fake_transport):
     call = fake.calls[0]
     assert "%2F" in call["path"]
     assert "S/1" not in call["path"]
+
+
+@pytest.mark.parametrize("bad", ["", ".", ".."])
+def test_q_rejects_dot_and_empty_segments(bad):
+    with pytest.raises(ValueError):
+        _q(bad)
+
+
+def test_q_accepts_normal_and_encodes_slash():
+    assert _q("P00000000000001") == "P00000000000001"
+    assert _q("S/1") == "S%2F1"
+    assert _q("..a") == "..a"
+
+
+@pytest.mark.parametrize("bad", ["", ".", ".."])
+async def test_client_rejects_dot_serial(client_with_fake_transport, bad):
+    client, fake = client_with_fake_transport
+    with pytest.raises(ValueError):
+        await client.charger_overview(bad)
+    assert fake.calls == []
+
+
+async def test_built_url_has_no_dot_segments(client_with_fake_transport):
+    from yarl import URL
+
+    client, fake = client_with_fake_transport
+    fake.queue({"serialNumber": "S/1"})
+    await client.charger_overview("S/1")
+    path = fake.calls[0]["path"]
+    assert URL("https://x" + path).raw_path == path
+    assert not {".", ".."} & set(path.split("/"))
 
 
 async def test_closed_client_raises():

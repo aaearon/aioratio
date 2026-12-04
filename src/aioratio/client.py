@@ -66,6 +66,14 @@ def _new_transaction_id() -> str:
 
 
 def _q(segment: str) -> str:
+    """Percent-encode a path segment, rejecting empty and dot segments.
+
+    ``.`` and ``..`` are not touched by percent-encoding and URL
+    normalisation would collapse them, redirecting the request to a
+    different API path.
+    """
+    if segment in ("", ".", ".."):
+        raise ValueError(f"invalid URL path segment: {segment!r}")
     return _url_quote(segment, safe="")
 
 

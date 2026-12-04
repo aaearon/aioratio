@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-04
+
+### Security
+
+- Path parameters (serial, user id, vehicle id) equal to `""`, `.` or `..` now
+  raise `ValueError` instead of being interpolated into the URL. Percent-encoding
+  leaves dots untouched and URL normalisation collapses them, so a serial of
+  `..` could redirect an authenticated request to a different API path.
+
 ### Internal
 
 - Added a `ruff` CI job (lint + format check, `src tests`, ruff 0.15.12) as a
