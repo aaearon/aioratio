@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from ._session import SessionLike
 from .const import API_BASE_URL, USER_AGENT
 from .exceptions import (
     RatioApiError,
@@ -38,7 +39,7 @@ class _CloudTransport:
         self,
         *,
         auth: CognitoSrpAuth,
-        session: aiohttp.ClientSession,
+        session: SessionLike,
         base_url: str = API_BASE_URL,
         timeout: float = 30.0,
     ) -> None:

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.13.2] — 2026-12-04
+
+### Changed
+
+- `RatioClient(session=...)` is now typed as the new `aioratio.SessionLike`
+  protocol (`request`, `post`, `close`) instead of `aiohttp.ClientSession`, so
+  duck-typed session wrappers type-check under strict mypy without subclassing
+  `ClientSession` (which emits a `DeprecationWarning`). `aiohttp.ClientSession`
+  still satisfies it; no runtime behaviour change.
+
 ## [0.13.1] — 2026-12-04
 
 ### Security
