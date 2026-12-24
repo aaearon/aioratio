@@ -90,9 +90,9 @@ optionally a `TokenStore`), use as an async context manager.
 
 Errors:
 
-- `RatioAuthError` -- credentials invalid, refresh expired, unsupported Cognito challenge.
-- `RatioApiError` -- non-2xx response from the REST API. Also raised when calling methods on a closed client.
-- `RatioRateLimitError` -- HTTP 429.
+- `RatioAuthError` -- credentials invalid, refresh expired, unsupported Cognito challenge. Never raised for a Cognito outage or throttling. `status` and `code` carry Cognito's HTTP status and exception type when it rejected the call.
+- `RatioApiError` -- non-2xx response from the REST API, or a Cognito outage, WAF block or malformed response (see `status`). Also raised when calling methods on a closed client.
+- `RatioRateLimitError` -- HTTP 429, or Cognito throttling (including "Password attempts exceeded").
 - `RatioConnectionError` -- network/timeout failure.
 - `RatioError` -- common base.
 
@@ -156,18 +156,26 @@ Construction options:
 | `get_product_information()` | `ProductInformationResponse` | Serial numbers, firmware/hardware versions. |
 | `get_charger_status()` | `ChargerStatusResponse` | Cloud-connection state + charging indicators. |
 | `get_charger_sensor_values()` | `ChargerSensorValuesResponse` | Live per-phase V/I. Voltages are deciV; use `voltage_phase_{1,2,3}_volts` / `current_phase_{1,2,3}_amps`. |
-| `charge_control(control)` | `ChargeControlResponse` | `ChargeControl.START` / `STOP` / `PAUSE` / `RESUME`. |
+| `charge_control(control)` | `ChargeControlResponse` | `ChargeControl.START` / `STOP`. |
 | `get_user_settings()` / `set_user_settings(update)` | … | Get returns `SettableValue`-wrapped fields (`{value, isChangeAllowed, allowedValues?, lowerLimit?, upperLimit?}`); set takes a flat `UserSettingsUpdate`. |
 | `get_solar_settings()` / `set_solar_settings(update)` | … | Same shape asymmetry. |
 | `get_time_settings()` / `set_time_settings(update)` | … | Same shape asymmetry. |
 | `get_network_status()` | `NetworkStatusResponse` | Wi-Fi / ethernet / IPv4 detail. SSID is base64 on the wire, decoded on `.ssid`. |
 | `get_ocpp_status()` / `get_backend_status()` | … | `central_system` / `url` are base64 on the wire, decoded on the property. |
 | `wifi_scan()` | `list[WifiAccessPoint]` | Triggers a scan and follows up with one `WifiAccessPointRequest` per AP. |
-| `wifi_connect(ssid, password)` | `WifiConnectResponse` | SSID is base64-encoded for you. Password wire format is unverified — see warning. |
+| `wifi_connect(ssid, password)` | `WifiConnectResponse` | Pass plain text; SSID and password are base64-encoded for you, as in the app source. The password encoding has not been captured on hardware. |
 
 Each command is gated against the charger's reported Inspiro IPC protocol
 version (read from the Version characteristic on connect); calls below the
 minimum raise `RatioBleUnsupportedCommandError` before any wire write.
+
+A response whose `result` is not `success` raises: `RatioBleUnsupportedCommandError`
+for `unsupported`, otherwise `RatioBleProtocolError`. The exception is
+`poll_sensor_values()`, which yields a rejected read (check `.result`) so chargers
+without sensor support do not cause reconnect loops.
+
+After a remote drop, call `disconnect()` or `connect()` again: the transport holds
+OS resources until then. `connect_timeout` applies to each connection attempt.
 
 ### Discovery
 
@@ -215,9 +223,9 @@ from "lost the link":
 - `RatioBleError` — common base for the optional BLE client.
 - `RatioBleConnectionError` — transport-level failure (scan, connect, GATT).
 - `RatioBleNotBondedError` — peer rejected GATT for lack of a bond.
-- `RatioBleProtocolError` — Inspiro IPC framing or response error.
+- `RatioBleProtocolError` — Inspiro IPC framing error, or the charger rejected the command.
 - `RatioBleUnsupportedCommandError` — command below the charger's protocol
-  version.
+  version, or reported as unsupported by the charger.
 
 `scripts/ble_smoke.py` walks the priority reads against a real charger
 (excluded from the wheel).
@@ -250,7 +258,7 @@ Files under `src/aioratio/`:
 
 - `client.py` — public `RatioClient` async context manager.
 - `_transport.py` -- private aiohttp transport. 401 -> invalidate_access_token -> retry once.
-- `auth.py` -- `CognitoSrpAuth` driver: USER_SRP first-login, ConfirmDevice + UpdateDeviceStatus, REFRESH_TOKEN_AUTH (with rotation handling), DEVICE_SRP_AUTH second-login. Refresh serialised via `asyncio.Lock`. Accepts a `timeout` parameter (default 30s) for Cognito HTTP calls. Exposes `invalidate_access_token()` for callers to force a refresh on the next access.
+- `auth.py` -- `CognitoSrpAuth` driver: USER_SRP first-login, ConfirmDevice + UpdateDeviceStatus, REFRESH_TOKEN_AUTH (with rotation handling), DEVICE_SRP_AUTH second-login. Refresh serialised via `asyncio.Lock`. Accepts a `timeout` parameter (default 30s) for Cognito HTTP calls. Exposes `invalidate_access_token(rejected_token=None)` to force a refresh on the next access; passing the rejected token makes concurrent 401s share one refresh.
 - `srp.py` — pure-Python Cognito SRP-6a (3072-bit MODP, `Caldera Derived Key` HKDF, Java-style timestamp). Uses Java `BigInteger.toByteArray()` (`padHex`) semantics throughout — variable length with `0x00` sign byte when high bit set. Both `UserSrp` and `DeviceSrp` variants.
 - `token_store.py` — `TokenBundle` dataclass + `TokenStore` ABC + `MemoryTokenStore` + `JsonFileTokenStore` (atomic write).
 - `models/` — dataclasses derived from APK DTOs: `Charger`, `ChargerOverview`, `ChargerStatus`, `UserSettings`, `ChargeSchedule`, `SolarSettings`, `InstallerOcppSettings`, `CpmsConfig`, `ChargerDiagnostics`, `Session`, `SessionHistoryPage`, `Vehicle`, plus nested types. All have a `from_dict()` classmethod tolerant of unknown fields. `InstallerOcppSettings.to_dict()` emits the flat PUT shape; `ChargerDiagnostics` and `ChargeSchedule` are read-only (no `to_dict`). Writes should go through the sparse `*Update` DTOs.
@@ -264,6 +272,7 @@ Confirmed-live behaviours:
 
 - First login flow: `InitiateAuth(USER_SRP_AUTH)` → `RespondToAuthChallenge(PASSWORD_VERIFIER)` → tokens + `NewDeviceMetadata` → `ConfirmDevice` (with our generated device verifier) → `UpdateDeviceStatus(remembered)`.
 - Subsequent login on a remembered device: PASSWORD_VERIFIER → `DEVICE_SRP_AUTH` → `DEVICE_PASSWORD_VERIFIER` → tokens.
+- If Cognito has forgotten the stored device, or rejects it during the device stage, the login restarts once without device metadata and registers a new device. A rejected password is never retried.
 - `REFRESH_TOKEN_AUTH` does **not** rotate the refresh token (server keeps the existing one; library handles either case).
 - `compute_x` uses the format `poolName + username + ":" + password` (no colon between pool and user). All `salt`, `verifier`, `A`, `B`, `u`, `S` use Java `BigInteger.toByteArray` byte semantics, not fixed-length padding.
 - `start-charge` requires `startCommandParameters` to always be present in the body (empty object is accepted; missing object is not).

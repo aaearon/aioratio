@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Permanent login lockout.** When Cognito no longer knew the stored device,
+  every login failed until the token store was deleted. The login now restarts
+  once without device metadata, as the app does. Rejected passwords are not
+  retried.
+- Cognito outages, throttling, WAF blocks and malformed responses raised
+  `RatioAuthError`, prompting users for new credentials, and a failed refresh
+  triggered a password login. They now raise `RatioApiError` or
+  `RatioRateLimitError`, with `status` set.
+- Concurrent 401s caused one token refresh each; they now share one.
+- Tokens were discarded when registering the device failed after a successful
+  login.
+- `charger_overview()` raises `RatioApiError`, not `RatioAuthError`, for an
+  empty or malformed response.
+- A session without `chargerSerialNumber` no longer fails the whole history page.
+- An unknown day in `ScheduleSlot.days` was dropped, so the PUT could erase the
+  stored week plan. It now raises `ValueError` before any request.
+- Explicit `null` in numeric cloud fields no longer raises `TypeError`, and
+  `delayedStart: {"value": null}` parses as `None` instead of 00:00.
+- BLE: `wifi_connect()` sent the password as plain text; the app base64-encodes
+  it. Open networks now send an empty `password`, which the app's serializer
+  requires. The `RuntimeWarning` is gone. Not yet confirmed on hardware.
+- BLE: `ChargeControl` sends `start` / `stop`, matching the app, instead of
+  `Start` / `Stop`.
+- BLE: the connection is released after a remote drop, a failed subscribe or a
+  cancelled `connect()`, and reconnecting subscribes to notifications again
+  (cleanup part of #37).
+- BLE: a queued command could be written after its caller had already received an
+  error, or to a later connection.
+- BLE: `connect_timeout` is now applied, per connection attempt.
+
+### Changed
+
+- **Breaking:** BLE commands raise when the charger answers with a result other
+  than `success`: `RatioBleUnsupportedCommandError` for `unsupported`, otherwise
+  `RatioBleProtocolError`. `poll_sensor_values()` still yields rejected reads.
+- **Breaking:** `Session.charger_serial_number` is `str | None`.
+- `RatioAuthError` has optional `status` and `code` attributes.
+- `CognitoSrpAuth.invalidate_access_token()` accepts the rejected token;
+  subclasses that override it must accept the argument.
+
 ## [0.13.2] — 2026-12-04
 
 ### Changed
