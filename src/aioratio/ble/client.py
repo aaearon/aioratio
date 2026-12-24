@@ -59,6 +59,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
 DisconnectedCallback = Callable[[], None]
 
+# ``JOIN_WIFI_NETWORK_TIMEOUT`` in the app's ``OnboardChargerRepositoryKt.java``.
+_WIFI_CONNECT_TIMEOUT = 45.0
+
 
 def _rejection(classname: str, body: dict[str, Any]) -> RatioBleError | None:
     """Return the error for a response whose ``result`` is not success.
@@ -405,22 +408,37 @@ class BleClient:
         comes from the app source (``WifiConnectRequest.java`` uses
         ``Base64StringSerializer`` for both fields) and has not been captured
         on hardware.
+
+        Joining can be slow, so this waits at least 45 s, as the app does, even
+        when ``command_timeout`` is shorter. Other commands queue meanwhile.
         """
         payload = {"ssid": b64_encode_text(ssid), "password": b64_encode_text(password or "")}
-        body = await self._command("WifiConnectRequest", payload)
+        body = await self._command(
+            "WifiConnectRequest",
+            payload,
+            timeout=max(self._command_timeout, _WIFI_CONNECT_TIMEOUT),
+        )
         return WifiConnectResponse.from_dict(body)
 
     # --------------------------------------------------------------- internals
 
-    async def _command(self, classname: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _command(
+        self, classname: str, payload: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
         """:meth:`_exchange`, raising if the charger rejects the command."""
-        body = await self._exchange(classname, payload)
+        body = await self._exchange(classname, payload, timeout=timeout)
         error = _rejection(classname, body)
         if error is not None:
             raise error
         return body
 
-    async def _exchange(self, classname: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _exchange(
+        self, classname: str, payload: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Send a request and return its response.
+
+        ``timeout`` overrides ``command_timeout`` for this request.
+        """
         if not self._connected:
             raise RatioBleConnectionError("BleClient is not connected")
         assert self._protocol_version is not None
@@ -455,7 +473,9 @@ class BleClient:
                 # caller looking cancelled-but-not-cancelled. ``asyncio.timeout``
                 # propagates cancellation cleanly through resolved futures.
                 try:
-                    async with asyncio.timeout(self._command_timeout):
+                    async with asyncio.timeout(
+                        self._command_timeout if timeout is None else timeout
+                    ):
                         _, response_body = await fut
                 except TimeoutError:
                     raise RatioBleConnectionError(

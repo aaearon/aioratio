@@ -33,6 +33,12 @@
 - BLE: a queued command could be written after its caller had already received an
   error, or to a later connection.
 - BLE: `connect_timeout` is now applied, per connection attempt.
+- BLE: `wifi_connect()` waits at least 45 s, as the app does, so a slow join is no
+  longer reported as a timeout after 15 s.
+- The login timestamp always uses English day and month names. Under a non-English
+  `LC_TIME` locale Cognito would have received names it does not accept.
+- `JsonFileTokenStore.load()` raises `RatioError`, not `AttributeError`, when the
+  file holds JSON that is not an object.
 
 ### Changed
 

@@ -273,3 +273,20 @@ async def test_charge_control_wire_values(
         await client.charge_control(control)
     body = json.loads(transport.writes[0][len("ChargeControlRequest") : -1])
     assert body["control"] == wire
+
+
+async def test_wifi_connect_outlasts_the_general_command_timeout() -> None:
+    """Joining a network is slow; the app allows 45 s for it."""
+    transport = FakeBleTransport(protocol_version=6)
+    client = BleClient(transport=transport, command_timeout=0.05)
+    await client.connect()
+
+    join = asyncio.create_task(client.wifi_connect("net", "hunter2"))
+    await asyncio.sleep(0.15)
+    assert not join.done()
+
+    frame = transport.writes[-1]
+    txn = json.loads(frame[frame.index(b"{") : -1])["transaction"]
+    transport._deliver("WifiConnectResponse", {"transaction": txn, "result": "success"})
+    assert (await join).result == "success"
+    await client.disconnect()

@@ -155,6 +155,14 @@ async def test_json_file_store_unparseable_raises_ratio_error(tmp_path) -> None:
         await store.load()
 
 
+@pytest.mark.parametrize("content", ["[]", "null", '"text"', "1"])
+async def test_json_file_store_non_object_raises_ratio_error(tmp_path, content: str) -> None:
+    path = tmp_path / "tokens.json"
+    path.write_text(content)
+    with pytest.raises(RatioError, match="Malformed token data"):
+        await JsonFileTokenStore(path).load()
+
+
 async def test_json_file_store_concurrent_saves(tmp_path) -> None:
     path = tmp_path / "tokens.json"
     store = JsonFileTokenStore(path)

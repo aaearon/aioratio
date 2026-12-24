@@ -163,7 +163,7 @@ Construction options:
 | `get_network_status()` | `NetworkStatusResponse` | Wi-Fi / ethernet / IPv4 detail. SSID is base64 on the wire, decoded on `.ssid`. |
 | `get_ocpp_status()` / `get_backend_status()` | … | `central_system` / `url` are base64 on the wire, decoded on the property. |
 | `wifi_scan()` | `list[WifiAccessPoint]` | Triggers a scan and follows up with one `WifiAccessPointRequest` per AP. |
-| `wifi_connect(ssid, password)` | `WifiConnectResponse` | Pass plain text; SSID and password are base64-encoded for you, as in the app source. The password encoding has not been captured on hardware. |
+| `wifi_connect(ssid, password)` | `WifiConnectResponse` | Pass plain text; SSID and password are base64-encoded for you, as in the app source. The password encoding has not been captured on hardware. Waits at least 45 s for the join. |
 
 Each command is gated against the charger's reported Inspiro IPC protocol
 version (read from the Version characteristic on connect); calls below the

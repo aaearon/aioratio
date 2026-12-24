@@ -172,6 +172,18 @@ def test_format_timestamp_unpadded_day(monkeypatch: pytest.MonkeyPatch) -> None:
     assert srp.format_timestamp() == "Thu Apr 30 17:32:00 UTC 2026"
 
 
+def test_format_timestamp_ignores_process_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cognito only accepts English names; ``strftime`` follows ``LC_TIME``."""
+    real_strftime = time.strftime
+
+    def german_strftime(fmt: str, t: time.struct_time) -> str:
+        return real_strftime(fmt.replace("%a", "Do").replace("%b", "Dez"), t)
+
+    monkeypatch.setattr(srp.time, "strftime", german_strftime)
+    fixed = time.struct_time((2026, 12, 24, 7, 5, 9, 3, 358, 0))
+    assert srp.format_timestamp(fixed) == "Thu Dec 24 07:05:09 UTC 2026"
+
+
 def test_signature_roundtrip() -> None:
     hkdf_key = bytes(range(16))
     pool_name = "mH4sFjLoF"
