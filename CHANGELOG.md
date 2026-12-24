@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-24
+
 ### Fixed
 
 - **Permanent login lockout.** When Cognito no longer knew the stored device,
