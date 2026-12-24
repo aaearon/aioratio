@@ -8,7 +8,17 @@ class RatioError(Exception):
 
 
 class RatioAuthError(RatioError):
-    """Authentication / authorization failure."""
+    """Authentication / authorization failure.
+
+    When Cognito rejected a call, ``status`` is the HTTP status code and
+    ``code`` the Cognito exception type (e.g. ``NotAuthorizedException``).
+    Both are ``None`` otherwise.
+    """
+
+    def __init__(self, *args: object, status: int | None = None, code: str | None = None) -> None:
+        super().__init__(*args)
+        self.status: int | None = status
+        self.code: str | None = code
 
 
 class RatioApiError(RatioError):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any, cast
 
@@ -11,7 +12,12 @@ import pytest
 
 from aioratio import auth as auth_mod
 from aioratio.auth import CognitoSrpAuth, TokenBundle
-from aioratio.exceptions import RatioAuthError
+from aioratio.exceptions import (
+    RatioApiError,
+    RatioAuthError,
+    RatioError,
+    RatioRateLimitError,
+)
 from aioratio.token_store import TokenStore
 
 
@@ -505,3 +511,399 @@ async def test_invalidate_access_token_no_bundle() -> None:
     )
     await auth.invalidate_access_token()  # should not raise
     assert await store.load() is None
+
+
+# ---------------------------------------------------------------------------
+# HTTP-level tests: everything below runs the real _cognito_call.
+# ---------------------------------------------------------------------------
+
+_PASSWORD_VERIFIER: dict[str, Any] = {
+    "ChallengeName": "PASSWORD_VERIFIER",
+    "ChallengeParameters": {
+        "USERNAME": "u",
+        "USER_ID_FOR_SRP": "u",
+        "SRP_B": "12" * 192,
+        "SALT": "ab",
+        "SECRET_BLOCK": "c2I=",
+    },
+}
+_DEVICE_SRP_AUTH: dict[str, Any] = {
+    "ChallengeName": "DEVICE_SRP_AUTH",
+    "ChallengeParameters": {"USERNAME": "u"},
+}
+_DEVICE_PASSWORD_VERIFIER: dict[str, Any] = {
+    "ChallengeName": "DEVICE_PASSWORD_VERIFIER",
+    "ChallengeParameters": {
+        "USERNAME": "u",
+        "SRP_B": "34" * 192,
+        "SALT": "cd",
+        "SECRET_BLOCK": "c2I=",
+    },
+}
+
+
+def _aws_error(err_type: str, message: str = "msg", status: int = 400) -> tuple[int, str]:
+    return status, json.dumps({"__type": err_type, "message": message})
+
+
+_DEVICE_GONE = _aws_error("ResourceNotFoundException", "Device does not exist.")
+_BAD_PASSWORD = _aws_error("NotAuthorizedException", "Incorrect username or password.")
+_REFRESH_REJECTED = _aws_error("NotAuthorizedException", "Invalid Refresh Token")
+
+
+class _ScriptedResponse:
+    def __init__(self, status: int, text: str) -> None:
+        self.status = status
+        self._text = text
+
+    async def text(self) -> str:
+        return self._text
+
+    async def __aenter__(self) -> _ScriptedResponse:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+
+_dumps = json.dumps  # ``json`` is a parameter name in post()
+
+
+class ScriptedSession:
+    """Replays HTTP responses in order and records each request.
+
+    A script entry is a dict (sent as a 200 JSON body), a ``(status, text)``
+    pair, or an exception to raise.
+    """
+
+    def __init__(self, *script: dict[str, Any] | tuple[int, str] | BaseException) -> None:
+        self.script = list(script)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def post(self, url: str, *, headers: Any, json: Any, timeout: Any) -> _ScriptedResponse:
+        self.calls.append((headers["X-Amz-Target"].rsplit(".", 1)[-1], json))
+        assert self.script, f"unexpected Cognito call: {self.steps[-1]}"
+        entry = self.script.pop(0)
+        if isinstance(entry, BaseException):
+            raise entry
+        if isinstance(entry, dict):
+            entry = (200, _dumps(entry))
+        return _ScriptedResponse(*entry)
+
+    @property
+    def steps(self) -> list[str]:
+        """Auth flow, challenge name or API target of every call, in order."""
+        return [b.get("AuthFlow") or b.get("ChallengeName") or t for t, b in self.calls]
+
+
+def _http_auth(store: FakeStore, session: ScriptedSession) -> CognitoSrpAuth:
+    auth = make_auth(store)
+    auth._session = cast(Any, session)
+    return auth
+
+
+def _device_bundle(**overrides: Any) -> TokenBundle:
+    """An expired bundle for a remembered device."""
+    values: dict[str, Any] = {
+        "access_token": "OLD",
+        "id_token": "OLDID",
+        "refresh_token": "OLDREFRESH",
+        "expires_at": time.time() - 100,
+        "device_key": "DK",
+        "device_group_key": "DGK",
+        "device_password": "DPW",
+    }
+    return TokenBundle(**{**values, **overrides})
+
+
+_FRESH_LOGIN: list[dict[str, Any] | tuple[int, str] | BaseException] = [
+    _PASSWORD_VERIFIER,
+    {"AuthenticationResult": _auth_result(access="FRESH", new_device=("DK2", "DGK2"))},
+    {},
+    {},
+]
+_FRESH_LOGIN_STEPS = [
+    "USER_SRP_AUTH",
+    "PASSWORD_VERIFIER",
+    "ConfirmDevice",
+    "UpdateDeviceStatus",
+]
+
+# (responses up to and including the rejection, steps they answer)
+_STALE_DEVICE_CASES = [
+    pytest.param([_DEVICE_GONE], ["USER_SRP_AUTH"], id="gone-at-initiate"),
+    pytest.param(
+        [_PASSWORD_VERIFIER, _DEVICE_GONE],
+        ["USER_SRP_AUTH", "PASSWORD_VERIFIER"],
+        id="gone-at-password-verifier",
+    ),
+    pytest.param(
+        [_PASSWORD_VERIFIER, _DEVICE_SRP_AUTH, _DEVICE_GONE],
+        ["USER_SRP_AUTH", "PASSWORD_VERIFIER", "DEVICE_SRP_AUTH"],
+        id="gone-at-device-srp",
+    ),
+    pytest.param(
+        [_PASSWORD_VERIFIER, _DEVICE_SRP_AUTH, _BAD_PASSWORD],
+        ["USER_SRP_AUTH", "PASSWORD_VERIFIER", "DEVICE_SRP_AUTH"],
+        id="rejected-at-device-srp",
+    ),
+    pytest.param(
+        [_PASSWORD_VERIFIER, _DEVICE_SRP_AUTH, _DEVICE_PASSWORD_VERIFIER, _BAD_PASSWORD],
+        ["USER_SRP_AUTH", "PASSWORD_VERIFIER", "DEVICE_SRP_AUTH", "DEVICE_PASSWORD_VERIFIER"],
+        id="rejected-at-device-password-verifier",
+    ),
+]
+
+
+@pytest.mark.parametrize("entry_point", ["login", "get_access_token"])
+@pytest.mark.parametrize(("rejection", "steps"), _STALE_DEVICE_CASES)
+async def test_stale_device_restarts_login_without_device(
+    rejection: list[Any], steps: list[str], entry_point: str
+) -> None:
+    store = FakeStore(_device_bundle())
+    if entry_point == "login":
+        session = ScriptedSession(*rejection, *_FRESH_LOGIN)
+        await _http_auth(store, session).login()
+        login_steps, login_calls = session.steps, session.calls
+    else:
+        session = ScriptedSession(_REFRESH_REJECTED, *rejection, *_FRESH_LOGIN)
+        assert await _http_auth(store, session).get_access_token() == "FRESH"
+        assert session.steps[0] == "REFRESH_TOKEN_AUTH"
+        login_steps, login_calls = session.steps[1:], session.calls[1:]
+
+    assert login_steps == steps + _FRESH_LOGIN_STEPS
+    assert login_calls[0][1]["AuthParameters"]["DEVICE_KEY"] == "DK"
+    _, retry_init = login_calls[len(steps)]
+    _, retry_verifier = login_calls[len(steps) + 1]
+    assert "DEVICE_KEY" not in retry_init["AuthParameters"]
+    assert "DEVICE_KEY" not in retry_verifier["ChallengeResponses"]
+
+    assert store.bundle is not None
+    assert store.bundle.access_token == "FRESH"
+    assert store.bundle.device_key == "DK2"
+    assert store.bundle.device_group_key == "DGK2"
+    assert store.bundle.device_password not in (None, "DPW")
+
+
+async def test_device_challenge_with_incomplete_stored_device_restarts_login() -> None:
+    store = FakeStore(_device_bundle(device_password=None))
+    session = ScriptedSession(_PASSWORD_VERIFIER, _DEVICE_SRP_AUTH, *_FRESH_LOGIN)
+    bundle = await _http_auth(store, session).login()
+    assert bundle.device_key == "DK2"
+    assert session.steps == ["USER_SRP_AUTH", "PASSWORD_VERIFIER", *_FRESH_LOGIN_STEPS]
+
+
+async def test_bad_password_with_stored_device_is_not_retried() -> None:
+    old = _device_bundle()
+    store = FakeStore(old)
+    session = ScriptedSession(_PASSWORD_VERIFIER, _BAD_PASSWORD)
+    with pytest.raises(RatioAuthError, match="Incorrect username"):
+        await _http_auth(store, session).login()
+    assert session.steps == ["USER_SRP_AUTH", "PASSWORD_VERIFIER"]
+    assert store.bundle is old
+    assert store.saves == []
+
+
+async def test_resource_not_found_without_stored_device_is_not_retried() -> None:
+    session = ScriptedSession(
+        _aws_error("ResourceNotFoundException", "User pool client does not exist.")
+    )
+    with pytest.raises(RatioAuthError, match="client does not exist"):
+        await _http_auth(FakeStore(), session).login()
+    assert session.steps == ["USER_SRP_AUTH"]
+
+
+@pytest.mark.parametrize(
+    "failure", [_aws_error("InternalErrorException", status=500), _aws_error("ThrottlingException")]
+)
+async def test_outage_during_device_stage_is_not_retried(failure: tuple[int, str]) -> None:
+    session = ScriptedSession(_PASSWORD_VERIFIER, _DEVICE_SRP_AUTH, failure)
+    with pytest.raises(RatioApiError):
+        await _http_auth(FakeStore(_device_bundle()), session).login()
+    assert session.steps == ["USER_SRP_AUTH", "PASSWORD_VERIFIER", "DEVICE_SRP_AUTH"]
+
+
+@pytest.mark.parametrize(
+    ("retry", "match"),
+    [
+        ([_DEVICE_GONE], "Device does not exist"),
+        ([_PASSWORD_VERIFIER, _BAD_PASSWORD], "Incorrect username"),
+        ([_PASSWORD_VERIFIER, _DEVICE_SRP_AUTH], "DEVICE_SRP_AUTH"),
+    ],
+)
+async def test_failed_retry_raises_its_error_and_keeps_bundle(retry: list[Any], match: str) -> None:
+    old = _device_bundle()
+    store = FakeStore(old)
+    session = ScriptedSession(_DEVICE_GONE, *retry)
+    with pytest.raises(RatioAuthError, match=match):
+        await _http_auth(store, session).login()
+    assert session.script == []
+    assert store.bundle is old
+    assert store.saves == []
+    assert old.device_key == "DK"
+
+
+_NON_AUTH_CASES = [
+    # 429 regardless of body
+    pytest.param(429, "", RatioRateLimitError, id="429-empty"),
+    pytest.param(429, "<html>slow down</html>", RatioRateLimitError, id="429-html"),
+    pytest.param(429, "[]", RatioRateLimitError, id="429-array"),
+    pytest.param(
+        *_aws_error("NotAuthorizedException", status=429), RatioRateLimitError, id="429-auth-type"
+    ),
+    # throttling types
+    *(
+        pytest.param(*_aws_error(name), RatioRateLimitError, id=name)
+        for name in (
+            "TooManyRequestsException",
+            "LimitExceededException",
+            "TooManyFailedAttemptsException",
+            "ThrottlingException",
+            "com.amazonaws.cognito#TooManyRequestsException",
+        )
+    ),
+    pytest.param(
+        *_aws_error("NotAuthorizedException", "Password attempts exceeded"),
+        RatioRateLimitError,
+        id="password-attempts-exceeded",
+    ),
+    # >= 500 regardless of body or type
+    pytest.param(503, "", RatioApiError, id="503-empty"),
+    pytest.param(502, "<html>bad gateway</html>", RatioApiError, id="502-html"),
+    pytest.param(500, "[]", RatioApiError, id="500-array"),
+    pytest.param(
+        *_aws_error("NotAuthorizedException", status=500), RatioApiError, id="500-auth-type"
+    ),
+    pytest.param(
+        *_aws_error("TooManyRequestsException", status=503), RatioApiError, id="503-throttle-type"
+    ),
+    # not a JSON object
+    pytest.param(200, "<html>portal</html>", RatioApiError, id="200-html"),
+    pytest.param(403, "<html>blocked</html>", RatioApiError, id="403-html"),
+    pytest.param(200, "[]", RatioApiError, id="200-array"),
+    pytest.param(200, "null", RatioApiError, id="200-null"),
+    pytest.param(400, '"text"', RatioApiError, id="400-string"),
+    # 4xx without a usable type, and WAF
+    pytest.param(400, "", RatioApiError, id="400-empty"),
+    pytest.param(403, '{"message":"Forbidden"}', RatioApiError, id="403-untyped"),
+    pytest.param(400, '{"__type":null}', RatioApiError, id="400-null-type"),
+    pytest.param(
+        *_aws_error("ForbiddenException", "Request not allowed due to WAF block."),
+        RatioApiError,
+        id="waf",
+    ),
+]
+
+
+@pytest.mark.parametrize(("status", "text", "expected"), _NON_AUTH_CASES)
+async def test_non_auth_failure_on_refresh_is_not_an_auth_error(
+    status: int, text: str, expected: type[RatioApiError]
+) -> None:
+    """Outages and throttling keep their class and never fall back to a login."""
+    old = _device_bundle()
+    store = FakeStore(old)
+    session = ScriptedSession((status, text))
+    with pytest.raises(RatioError) as ei:
+        await _http_auth(store, session).get_access_token()
+    assert type(ei.value) is expected
+    assert cast(RatioApiError, ei.value).status == status
+    assert session.steps == ["REFRESH_TOKEN_AUTH"]
+    assert store.bundle is old
+
+
+@pytest.mark.parametrize(
+    "err_type",
+    [
+        "NotAuthorizedException",
+        "UserNotFoundException",
+        "PasswordResetRequiredException",
+        "UserNotConfirmedException",
+        "InvalidParameterException",
+        "ResourceNotFoundException",
+        "SomeFutureException",
+    ],
+)
+async def test_typed_4xx_is_auth_error_with_status(err_type: str) -> None:
+    session = ScriptedSession(_aws_error(f"com.amazonaws#{err_type}", "why"))
+    with pytest.raises(RatioAuthError) as ei:
+        await _http_auth(FakeStore(), session)._cognito_call("InitiateAuth", {})
+    assert str(ei.value) == f"{err_type}: why"
+    assert ei.value.status == 400
+
+
+async def test_undecodable_body_is_api_error() -> None:
+    class Undecodable(_ScriptedResponse):
+        async def text(self) -> str:
+            return b"\xff".decode("utf-8")
+
+    class Session(ScriptedSession):
+        def post(self, *args: Any, **kwargs: Any) -> _ScriptedResponse:
+            return Undecodable(502, "")
+
+    with pytest.raises(RatioApiError) as ei:
+        await _http_auth(FakeStore(), Session())._cognito_call("InitiateAuth", {})
+    assert ei.value.status == 502
+
+
+async def test_malformed_success_body_does_not_leak_tokens() -> None:
+    session = ScriptedSession((200, '{"AuthenticationResult":{"AccessToken":"SECRET'))
+    with pytest.raises(RatioApiError) as ei:
+        await _http_auth(FakeStore(), session)._cognito_call("InitiateAuth", {})
+    assert "SECRET" not in str(ei.value)
+    assert ei.value.__cause__ is None
+    assert ei.value.__context__ is None
+
+
+async def test_non_json_error_body_is_truncated() -> None:
+    session = ScriptedSession((503, "x" * 10_000))
+    with pytest.raises(RatioApiError) as ei:
+        await _http_auth(FakeStore(), session)._cognito_call("InitiateAuth", {})
+    assert "xxx" in str(ei.value)
+    assert len(str(ei.value)) < 300
+
+
+_DEVICE_CALL_FAILURES = [
+    _aws_error("InternalErrorException", status=500),
+    _aws_error("NotAuthorizedException"),
+    aiohttp.ClientConnectionError("reset"),
+]
+
+
+@pytest.mark.parametrize("failure", _DEVICE_CALL_FAILURES)
+async def test_confirm_device_failure_keeps_tokens_without_device(failure: Any) -> None:
+    store = FakeStore()
+    session = ScriptedSession(*_FRESH_LOGIN[:2], failure)
+    bundle = await _http_auth(store, session).login()
+    assert store.bundle is bundle
+    assert (bundle.access_token, bundle.refresh_token) == ("FRESH", "REFRESH")
+    assert (bundle.device_key, bundle.device_group_key, bundle.device_password) == (None,) * 3
+    assert session.steps == ["USER_SRP_AUTH", "PASSWORD_VERIFIER", "ConfirmDevice"]
+
+
+@pytest.mark.parametrize("failure", _DEVICE_CALL_FAILURES)
+async def test_update_device_status_failure_keeps_tokens_and_device(failure: Any) -> None:
+    store = FakeStore()
+    session = ScriptedSession(*_FRESH_LOGIN[:3], failure)
+    bundle = await _http_auth(store, session).login()
+    assert store.bundle is bundle
+    assert bundle.access_token == "FRESH"
+    assert (bundle.device_key, bundle.device_group_key) == ("DK2", "DGK2")
+    assert bundle.device_password
+
+
+@pytest.mark.parametrize("completed", [2, 3])
+async def test_cancellation_during_device_registration_propagates(completed: int) -> None:
+    session = ScriptedSession(*_FRESH_LOGIN[:completed], asyncio.CancelledError())
+    store = FakeStore()
+    with pytest.raises(asyncio.CancelledError):
+        await _http_auth(store, session).login()
+    assert store.bundle is None
+
+
+async def test_invalidate_rejected_token_only_expires_that_token() -> None:
+    store = FakeStore(_device_bundle(access_token="CURRENT", expires_at=time.time() + 1000))
+    auth = make_auth(store)
+    await auth.invalidate_access_token("SUPERSEDED")
+    assert store.bundle is not None and not store.bundle.is_expired
+    await auth.invalidate_access_token("CURRENT")
+    assert store.bundle.is_expired
