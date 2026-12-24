@@ -1541,3 +1541,105 @@ def test_user_settings_propagates_is_change_allowed():
     assert s.start_mode.is_change_allowed is False
     assert s.charging_mode is not None
     assert s.charging_mode.is_change_allowed is True
+
+
+# ----- Nullable / unexpected cloud values -----------------------------------
+
+
+def _session_payload(session_id: str, **extra: object) -> dict[str, object]:
+    time_data = {"userUuid": None, "type": "USER", "time": 1700000000}
+    return {
+        "userId": None,
+        "begin": time_data,
+        "end": time_data,
+        "sessionId": session_id,
+        "totalChargingEnergy": 1200,
+        "vehicle": None,
+        **extra,
+    }
+
+
+def test_session_history_page_tolerates_missing_and_null_serial():
+    page = SessionHistoryPage.from_dict(
+        {
+            "chargeSessions": [
+                _session_payload("a", chargerSerialNumber="SN1"),
+                _session_payload("b"),
+                _session_payload("c", chargerSerialNumber=None),
+            ],
+            "nextToken": None,
+        }
+    )
+    assert [s.session_id for s in page.sessions] == ["a", "b", "c"]
+    assert [s.charger_serial_number for s in page.sessions] == ["SN1", None, None]
+
+
+@pytest.mark.parametrize("day", ["Tues", "mondays", "", "mo"])
+def test_charge_schedule_update_rejects_unknown_day(day: str):
+    update = ChargeScheduleUpdate(slots=[ScheduleSlot(start="22:00", end="06:00", days=[day])])
+    with pytest.raises(ValueError, match="Monday|monday") as excinfo:
+        update.to_dict()
+    assert repr(day) in str(excinfo.value)
+    assert "mon" in str(excinfo.value)
+
+
+def test_charge_schedule_update_accepts_full_and_short_days_in_any_case():
+    update = ChargeScheduleUpdate(
+        slots=[ScheduleSlot(start="22:00", end="06:00", days=["MoNdAy", "tUe", "SUN"])]
+    )
+    week = update.to_dict()["weekSchedule"]
+    assert [day for day, entries in week.items() if entries] == ["monday", "tuesday", "sunday"]
+
+
+def test_null_actual_charging_power_defaults_to_zero():
+    status = ChargeSessionStatus.from_dict({"actualChargingPower": None})
+    assert status.actual_charging_power == 0
+
+
+def test_null_last_updated_defaults_to_zero():
+    overview = ChargerOverview.from_dict(
+        {"serialNumber": "S1", "lastUpdatedTimestamps": [{"lastUpdated": None}]}
+    )
+    assert overview.last_updated_timestamps[0].last_updated == 0
+
+
+def test_null_session_numbers_default_to_zero():
+    payload = _session_payload("a", chargerSerialNumber="SN1", totalChargingEnergy=None)
+    payload["begin"] = {"userUuid": None, "type": "USER", "time": None}
+    session = Session.from_dict(payload)
+    assert session.total_charging_energy == 0
+    assert session.begin is not None
+    assert session.begin.time == 0
+
+
+@pytest.mark.parametrize("null", [None, {"value": None, "isChangeAllowed": True}])
+def test_delayed_start_null_hour_and_minute_default_to_zero(null: object):
+    setting = DelayedStartSetting.from_dict({"beginTimeHour": null, "beginTimeMinute": null})
+    assert (setting.begin_time_hour, setting.begin_time_minute) == (0, 0)
+
+
+def test_schedule_slot_null_times():
+    """A null hour means no time, a null minute means minute zero, as when missing."""
+    unset = ScheduleSlot.from_dict({"beginTimeHour": None, "endTimeHour": None})
+    assert (unset.start, unset.end) == (None, None)
+    on_the_hour = ScheduleSlot.from_dict(
+        {
+            "beginTimeHour": 22,
+            "beginTimeMinute": None,
+            "endTimeHour": 6,
+            "endTimeMinute": None,
+        }
+    )
+    assert (on_the_hour.start, on_the_hour.end) == ("22:00", "06:00")
+
+
+def test_charge_schedule_null_wrapped_delayed_start_is_none():
+    schedule = ChargeSchedule.from_dict({"delayedStart": {"value": None, "isChangeAllowed": False}})
+    assert schedule.delayed_start is None
+
+
+def test_charge_schedule_flat_delayed_start_still_parses():
+    schedule = ChargeSchedule.from_dict(
+        {"delayedStart": {"beginTimeHour": 7, "beginTimeMinute": 30}}
+    )
+    assert schedule.delayed_start == DelayedStartSetting(7, 30)

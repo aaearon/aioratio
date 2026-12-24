@@ -426,10 +426,12 @@ class ScheduleSlot:
         days = data.get("days") or []
         start = data.get("start") or data.get("startTime")
         end = data.get("end") or data.get("endTime")
-        if start is None and "beginTimeHour" in data:
-            start = f"{data['beginTimeHour']:02d}:{data.get('beginTimeMinute', 0):02d}"
-        if end is None and "endTimeHour" in data:
-            end = f"{data['endTimeHour']:02d}:{data.get('endTimeMinute', 0):02d}"
+        if start is None and data.get("beginTimeHour") is not None:
+            start = (
+                f"{data['beginTimeHour']:02d}:{_unwrap_value(data.get('beginTimeMinute'), 0):02d}"
+            )
+        if end is None and data.get("endTimeHour") is not None:
+            end = f"{data['endTimeHour']:02d}:{_unwrap_value(data.get('endTimeMinute'), 0):02d}"
         return cls(
             start=start,
             end=end,
@@ -469,14 +471,22 @@ def _week_schedule(slots: list[ScheduleSlot]) -> dict[str, list[dict[str, Any]]]
     required (``addElement("monday", false)`` ...), so every day is present
     even when it holds no sessions. A slot with no ``days`` applies to all of
     them, matching the previous behaviour.
+
+    An unrecognised day raises ``ValueError``: dropping it would send an empty
+    week and erase the stored plan.
     """
     week: dict[str, list[dict[str, Any]]] = {day: [] for day in _DAYS}
     for slot in slots:
         serialised = slot.to_dict()
         for day in slot.days or _DAYS:
             day_lower = _DAY_ABBR_TO_FULL.get(str(day).upper(), str(day).lower())
-            if day_lower in week:
-                week[day_lower].append(dict(serialised))
+            if day_lower not in week:
+                raise ValueError(
+                    f"ScheduleSlot.days has unknown day {day!r}; use full names "
+                    f"({', '.join(_DAYS)}) or three-letter abbreviations "
+                    f"({', '.join(a.lower() for a in _DAY_ABBR_TO_FULL)}), in any case"
+                )
+            week[day_lower].append(dict(serialised))
     return week
 
 
@@ -522,7 +532,8 @@ class ChargeSchedule:
 
         ds_raw = data.get("delayedStart")
         delayed_start: DelayedStartSetting | None = None
-        if isinstance(ds_raw, dict):
+        # ``{"value": null}`` is an unset delayed start, not one at 00:00.
+        if isinstance(ds_raw, dict) and not ("value" in ds_raw and ds_raw["value"] is None):
             delayed_start = DelayedStartSetting.from_dict(ds_raw)
 
         return cls(
@@ -776,7 +787,7 @@ def _unwrap_value(v: Any, default: Any = None) -> Any:
     primitive and the ``{"value": ...}`` shape.
     """
     if isinstance(v, dict) and "value" in v:
-        return v["value"]
+        v = v["value"]
     return v if v is not None else default
 
 

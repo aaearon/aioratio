@@ -19,6 +19,11 @@ def _required(data: dict[str, Any], key: str) -> Any:
     return data[key]
 
 
+def _int_or_zero(value: Any) -> int:
+    """``int(value)``, treating an explicit ``null`` like a missing key."""
+    return 0 if value is None else int(value)
+
+
 @dataclass(slots=True)
 class Charger:
     """Basic charger registration record.
@@ -118,7 +123,7 @@ class ChargeSessionStatus:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
-            actual_charging_power=int(data.get("actualChargingPower", 0)),
+            actual_charging_power=_int_or_zero(data.get("actualChargingPower")),
             vehicle_id=data.get("vehicleId"),
         )
 
@@ -181,7 +186,7 @@ class LastUpdatedTimestamp:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
-            last_updated=int(data.get("lastUpdated", 0)),
+            last_updated=_int_or_zero(data.get("lastUpdated")),
             setting=data.get("setting"),
         )
 
