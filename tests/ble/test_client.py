@@ -96,9 +96,9 @@ async def test_charge_control_sends_control_field(transport: FakeBleTransport) -
     try:
         resp = await client.charge_control(ChargeControl.STOP)
         assert resp.result == "success"
-        # Check the on-wire body had control=Stop.
+        # Check the on-wire body had control=stop.
         body = json.loads(transport.writes[0][len("ChargeControlRequest") : -1])
-        assert body["control"] == "Stop"
+        assert body["control"] == "stop"
         # And a 16-char alphanumeric transaction ID.
         assert len(body["transaction"]) == 16
     finally:
@@ -164,12 +164,14 @@ async def test_set_time_settings_required_fields(transport: FakeBleTransport) ->
         await client.disconnect()
 
 
-async def test_wifi_connect_base64_encodes_ssid(transport: FakeBleTransport) -> None:
-    """Per the 2026-05-13 walk, SSIDs are base64-encoded on the wire.
-
-    Password handling is provisional — passing a non-``None`` password must
-    emit a ``RuntimeWarning`` so the caller can decide whether to proceed.
-    """
+@pytest.mark.parametrize(
+    ("password", "wire"),
+    [("hunter2", "aHVudGVyMg=="), ("pässwörd", "cMOkc3N3w7ZyZA=="), ("", ""), (None, "")],
+)
+async def test_wifi_connect_base64_encodes_ssid_and_password(
+    transport: FakeBleTransport, password: str | None, wire: str
+) -> None:
+    """The app base64-encodes both fields and always sends ``password``."""
     import warnings
 
     transport.register_static(
@@ -177,38 +179,14 @@ async def test_wifi_connect_base64_encodes_ssid(transport: FakeBleTransport) -> 
         "WifiConnectResponse",
         {"result": "success"},
     )
-    client = BleClient(transport=transport)
-    await client.connect()
+    client = await _connected_client(transport)
     try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            await client.wifi_connect("TestNet", password="hunter2")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await client.wifi_connect("TestNet", password=password)
         body = json.loads(transport.writes[0][len("WifiConnectRequest") : -1])
         assert body["ssid"] == "VGVzdE5ldA=="
-        assert body["password"] == "hunter2"
-        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
-        assert any("password wire format" in str(w.message) for w in runtime_warnings)
-    finally:
-        await client.disconnect()
-
-
-async def test_wifi_connect_open_network_no_warning(transport: FakeBleTransport) -> None:
-    """``password=None`` (open network) must not emit a RuntimeWarning."""
-    import warnings
-
-    transport.register_static(
-        "WifiConnectRequest",
-        "WifiConnectResponse",
-        {"result": "success"},
-    )
-    client = BleClient(transport=transport)
-    await client.connect()
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            await client.wifi_connect("TestNet", password=None)
-        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
-        assert runtime_warnings == []
+        assert body["password"] == wire
     finally:
         await client.disconnect()
 

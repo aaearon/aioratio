@@ -22,8 +22,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..exceptions import (
     RatioBleConnectionError,
+    RatioBleError,
     RatioBleNotBondedError,
     RatioBleProtocolError,
+    RatioBleUnsupportedCommandError,
 )
 from .codec import decode_responses, encode_request
 from .models import (
@@ -45,6 +47,7 @@ from .models import (
     WifiConnectResponse,
     WifiScanResponse,
     b64_encode_text,
+    is_success,
 )
 from .protocol import require_version
 from .transactions import TransactionRegistry, new_transaction_id
@@ -57,11 +60,29 @@ if TYPE_CHECKING:  # pragma: no cover
 DisconnectedCallback = Callable[[], None]
 
 
+def _rejection(classname: str, body: dict[str, Any]) -> RatioBleError | None:
+    """Return the error for a response whose ``result`` is not success.
+
+    Like the app, anything but ``"success"`` counts as a failure. The message
+    never includes the payload, which can hold the Wi-Fi password.
+    """
+    result = body.get("result")
+    if not isinstance(result, str) or is_success(result):
+        return None
+    message = f"charger rejected {classname}: result={result!r}"
+    if result.lower() == "unsupported":
+        return RatioBleUnsupportedCommandError(message)
+    return RatioBleProtocolError(message)
+
+
 class BleClient:
     """Inspiro IPC client for a single Ratio EV charger.
 
     Construct with a ``BLEDevice`` (so HA's BT-proxy routing works) or use
     :meth:`from_address` for quick scripts.
+
+    ``connect_timeout`` limits each connection attempt; ``connect()`` makes
+    several, so it can take longer overall.
     """
 
     def __init__(
@@ -87,6 +108,13 @@ class BleClient:
         self._protocol_version: int | None = None
         self._connected = False
         self._send_lock = asyncio.Lock()
+        # Serializes connect() and disconnect() against each other.
+        self._lifecycle_lock = asyncio.Lock()
+        # The transport may hold resources until its disconnect() succeeds,
+        # including after a remote drop or a failed connect.
+        self._needs_release = False
+        # Set when the link drops while connect() is still running.
+        self._link_lost = False
         # Per-connection: a fresh Future is installed in ``connect()`` and
         # resolved exactly once when the link drops (either explicit
         # ``disconnect()`` or a transport-side disconnect callback). Reusing
@@ -153,47 +181,71 @@ class BleClient:
     # -------------------------------------------------------------- lifecycle
 
     async def connect(self) -> None:
-        if self._connected:
-            return
-        self._transport.set_tx_callback(self._on_tx)
-        self._disconnect_future = asyncio.get_running_loop().create_future()
-        try:
-            await self._transport.connect()
-        except Exception as exc:
-            if _looks_like_bond_required(exc):
-                raise RatioBleNotBondedError(
-                    f"charger requires a bonded link before GATT access: {exc}"
-                ) from exc
-            raise RatioBleConnectionError(f"BLE connect failed: {exc}") from exc
-        try:
-            self._protocol_version = await self._transport.read_version()
-        except Exception as exc:
+        async with self._lifecycle_lock:
+            if self._connected:
+                return
+            self._rx_buffer.clear()
+            self._link_lost = False
+            self._transport.set_tx_callback(self._on_tx)
+            self._disconnect_future = asyncio.get_running_loop().create_future()
+            self._needs_release = True
             try:
-                await self._transport.disconnect()
-            except Exception:
-                pass
-            if _looks_like_bond_required(exc):
-                raise RatioBleNotBondedError(
-                    f"charger requires a bonded link before GATT access: {exc}"
-                ) from exc
-            raise RatioBleConnectionError(f"BLE connect failed: {exc}") from exc
-        self._connected = True
+                await self._transport.connect()
+                self._protocol_version = await self._transport.read_version()
+                if self._link_lost:
+                    raise RatioBleConnectionError("link dropped before connect completed")
+            except BaseException as exc:
+                # Includes cancellation, which must not leave the link open.
+                try:
+                    await self._release_transport()
+                except Exception:  # the original error matters more
+                    pass
+                if not isinstance(exc, Exception):
+                    raise
+                if _looks_like_bond_required(exc):
+                    raise RatioBleNotBondedError(
+                        f"charger requires a bonded link before GATT access: {exc}"
+                    ) from exc
+                raise RatioBleConnectionError(f"BLE connect failed: {exc}") from exc
+            self._connected = True
 
     async def disconnect(self) -> None:
-        if not self._connected:
+        """Close the link and free the transport's resources.
+
+        Safe to call at any time, any number of times. Call it after a remote
+        drop too: the transport still holds resources then. Waits for a
+        ``connect()`` in progress to finish before closing it.
+        """
+        async with self._lifecycle_lock:
+            was_connected = self._connected
+            self._connected = False
+            if was_connected:
+                self._registry.fail_all(RatioBleConnectionError("client disconnected"))
+            try:
+                await self._release_transport()
+            except Exception:
+                # After a remote drop there is no link left to fail to close.
+                if was_connected:
+                    raise
+            finally:
+                if was_connected:
+                    self._announce_disconnect()
+
+    async def _release_transport(self) -> None:
+        if not self._needs_release:
             return
-        self._connected = False
-        self._registry.fail_all(RatioBleConnectionError("client disconnected"))
-        try:
-            await self._transport.disconnect()
-        finally:
-            self._resolve_disconnect_future()
-            cb = self._disconnected_cb
-            if cb is not None:
-                try:
-                    cb()
-                except Exception:  # noqa: BLE001 — user callback
-                    pass
+        await self._transport.disconnect()
+        # Reached only on success, so an interrupted release can be retried.
+        self._needs_release = False
+
+    def _announce_disconnect(self) -> None:
+        self._resolve_disconnect_future()
+        cb = self._disconnected_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001 — user callback
+                pass
 
     def _resolve_disconnect_future(self) -> None:
         fut = self._disconnect_future
@@ -210,16 +262,11 @@ class BleClient:
         the BT event-loop callback path — must not block.
         """
         if not self._connected:
+            self._link_lost = True
             return
         self._connected = False
         self._registry.fail_all(RatioBleConnectionError("transport disconnected"))
-        self._resolve_disconnect_future()
-        cb = self._disconnected_cb
-        if cb is not None:
-            try:
-                cb()
-            except Exception:  # noqa: BLE001 — user callback
-                pass
+        self._announce_disconnect()
 
     async def __aenter__(self) -> BleClient:
         await self.connect()
@@ -254,15 +301,15 @@ class BleClient:
     # ------------------------------------------------------------- public API
 
     async def get_product_information(self) -> ProductInformationResponse:
-        body = await self._exchange("GetProductInformationRequest", {})
+        body = await self._command("GetProductInformationRequest", {})
         return ProductInformationResponse.from_dict(body)
 
     async def get_charger_status(self) -> ChargerStatusResponse:
-        body = await self._exchange("ChargerStatusRequest", {})
+        body = await self._command("ChargerStatusRequest", {})
         return ChargerStatusResponse.from_dict(body)
 
     async def get_charger_sensor_values(self) -> ChargerSensorValuesResponse:
-        body = await self._exchange("GetChargerSensorValuesRequest", {})
+        body = await self._command("GetChargerSensorValuesRequest", {})
         return ChargerSensorValuesResponse.from_dict(body)
 
     async def poll_sensor_values(
@@ -279,108 +326,107 @@ class BleClient:
         (e.g. Wi-Fi reconfiguration) can interleave during the inter-poll
         sleep without starving the poll.
 
-        If the link drops mid-loop, the next ``get_charger_sensor_values``
-        raises :class:`RatioBleConnectionError` and the iterator exits with
-        that exception — callers can ``except`` and reconnect.
+        If the link drops mid-loop, the next read raises
+        :class:`RatioBleConnectionError` and the iterator exits with that
+        exception — callers can ``except`` and reconnect.
+
+        Unlike :meth:`get_charger_sensor_values`, a read the charger rejects is
+        yielded (check ``result``) rather than raised, so chargers without
+        sensor support do not push callers into a reconnect loop.
         """
         while True:
-            yield await self.get_charger_sensor_values()
+            body = await self._exchange("GetChargerSensorValuesRequest", {})
+            yield ChargerSensorValuesResponse.from_dict(body)
             await asyncio.sleep(period)
 
     async def charge_control(self, control: ChargeControl) -> ChargeControlResponse:
-        body = await self._exchange("ChargeControlRequest", {"control": control.value})
+        body = await self._command("ChargeControlRequest", {"control": control.value})
         return ChargeControlResponse.from_dict(body)
 
     async def get_user_settings(self) -> UserSettingsResponse:
-        body = await self._exchange("GetUserSettingsRequest", {})
+        body = await self._command("GetUserSettingsRequest", {})
         return UserSettingsResponse.from_dict(body)
 
     async def set_user_settings(self, update: UserSettingsUpdate) -> None:
-        await self._exchange("SetUserSettingsRequest", update.to_dict())
+        await self._command("SetUserSettingsRequest", update.to_dict())
 
     async def get_solar_settings(self) -> SolarSettingsResponse:
-        body = await self._exchange("GetSolarSettingsRequest", {})
+        body = await self._command("GetSolarSettingsRequest", {})
         return SolarSettingsResponse.from_dict(body)
 
     async def set_solar_settings(self, update: SolarSettingsUpdate) -> None:
-        await self._exchange("SetSolarSettingsRequest", update.to_dict())
+        await self._command("SetSolarSettingsRequest", update.to_dict())
 
     async def get_time_settings(self) -> TimeSettingsResponse:
-        body = await self._exchange("GetTimeSettingsRequest", {})
+        body = await self._command("GetTimeSettingsRequest", {})
         return TimeSettingsResponse.from_dict(body)
 
     async def set_time_settings(self, update: TimeSettingsUpdate) -> None:
-        await self._exchange("SetTimeSettingsRequest", update.to_dict())
+        await self._command("SetTimeSettingsRequest", update.to_dict())
 
     async def get_network_status(self) -> NetworkStatusResponse:
-        body = await self._exchange("GetNetworkStatusRequest", {})
+        body = await self._command("GetNetworkStatusRequest", {})
         return NetworkStatusResponse.from_dict(body)
 
     async def get_ocpp_status(self) -> OcppStatusResponse:
-        body = await self._exchange("GetOcppStatusRequest", {})
+        body = await self._command("GetOcppStatusRequest", {})
         return OcppStatusResponse.from_dict(body)
 
     async def get_backend_status(self) -> BackendStatusResponse:
-        body = await self._exchange("GetBackendStatusRequest", {})
+        body = await self._command("GetBackendStatusRequest", {})
         return BackendStatusResponse.from_dict(body)
 
     async def wifi_scan(self) -> list[WifiAccessPoint]:
         """Trigger a scan and pull every reported access point.
 
         ``WifiScanResponse.numberOfFoundNetworks`` is the count; we follow up
-        with ``WifiAccessPointRequest(index=i)`` for each AP.
+        with ``WifiAccessPointRequest(index=i)`` for each AP. Like the app, an
+        access point the charger refuses to report is left out.
         """
-        scan_body = await self._exchange("WifiScanRequest", {})
+        scan_body = await self._command("WifiScanRequest", {})
         scan = WifiScanResponse.from_dict(scan_body)
         results: list[WifiAccessPoint] = []
         for index in range(scan.number_of_found_networks):
             ap_body = await self._exchange("WifiAccessPointRequest", {"index": index})
+            if _rejection("WifiAccessPointRequest", ap_body) is not None:
+                continue
             results.append(WifiAccessPoint.from_dict(ap_body))
         return results
 
     async def wifi_connect(self, ssid: str, password: str | None) -> WifiConnectResponse:
         """Connect the charger to a Wi-Fi network.
 
-        SSID is base64-encoded on the wire — confirmed against v3.13.2 firmware
-        on ``GetNetworkStatusResponse.wifi.configuredSsid``. Callers pass plain
-        text; we encode here.
+        Callers pass plain text; SSID and password are both base64-encoded
+        here. ``password=None`` (open network) is sent as an empty string,
+        because the app's serializer declares the field required.
 
-        **Password handling is PROVISIONAL.** The on-wire form of
-        ``WifiConnectRequest.password`` has not been captured against real
-        hardware. If the firmware expects base64 (matching ``ssid``), sending
-        plain text here will silently fail to connect — the charger may simply
-        reject the join without surfacing a parse error. When a non-``None``
-        password is provided we emit a ``RuntimeWarning`` so the caller can
-        decide whether to proceed. Open networks (``password=None``) are
-        unaffected.
+        The SSID encoding was confirmed against v3.13.2 firmware on
+        ``GetNetworkStatusResponse.wifi.configuredSsid``. The password encoding
+        comes from the app source (``WifiConnectRequest.java`` uses
+        ``Base64StringSerializer`` for both fields) and has not been captured
+        on hardware.
         """
-        import warnings
-
-        payload: dict[str, Any] = {"ssid": b64_encode_text(ssid)}
-        if password is not None:
-            warnings.warn(
-                "WifiConnectRequest password wire format is unverified; the "
-                "charger may silently reject this credential. Open this issue "
-                "with a Wireshark/btsnoop capture if you can.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            payload["password"] = password
-        body = await self._exchange("WifiConnectRequest", payload)
+        payload = {"ssid": b64_encode_text(ssid), "password": b64_encode_text(password or "")}
+        body = await self._command("WifiConnectRequest", payload)
         return WifiConnectResponse.from_dict(body)
 
     # --------------------------------------------------------------- internals
+
+    async def _command(self, classname: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """:meth:`_exchange`, raising if the charger rejects the command."""
+        body = await self._exchange(classname, payload)
+        error = _rejection(classname, body)
+        if error is not None:
+            raise error
+        return body
 
     async def _exchange(self, classname: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not self._connected:
             raise RatioBleConnectionError("BleClient is not connected")
         assert self._protocol_version is not None
         require_version(classname, self._protocol_version)
-
-        txn = new_transaction_id()
-        body = {**payload, "transaction": txn}
-        fut = self._registry.register(txn)
-        frame = encode_request(classname, body)
+        # One future per connection, so it identifies the one we were issued on.
+        connection = self._disconnect_future
 
         # Lock spans the full transaction (write + wait-for-response). The
         # decompiled APK holds an equivalent ``BluetoothService.java:931-963``
@@ -388,26 +434,39 @@ class BleClient:
         # (e.g. a sensor poll loop racing a Wi-Fi command) can interleave
         # writes and responses against the same charger.
         async with self._send_lock:
+            if not self._connected or self._disconnect_future is not connection:
+                raise RatioBleConnectionError(f"link dropped before {classname} was sent")
+            # Register only now: a queued request must not be failed by someone
+            # else's error and then still be written.
+            txn = new_transaction_id()
+            fut = self._registry.register(txn)
             try:
-                await self._transport.write_rx(frame)
-            except Exception as exc:
-                self._registry.cancel(txn)
-                raise RatioBleConnectionError(f"BLE write failed: {exc}") from exc
+                try:
+                    await self._transport.write_rx(
+                        encode_request(classname, {**payload, "transaction": txn})
+                    )
+                except Exception as exc:
+                    raise RatioBleConnectionError(f"BLE write failed: {exc}") from exc
 
-            # Use ``asyncio.timeout`` over ``wait_for``: when the response Future
-            # is already resolved (FakeBleTransport delivers via ``call_soon``,
-            # real transports under fast proxies are similarly fast), ``wait_for``
-            # absorbs any pending ``Task.cancel()`` on its way out — leaving the
-            # caller looking cancelled-but-not-cancelled. ``asyncio.timeout``
-            # propagates cancellation cleanly through resolved futures.
-            try:
-                async with asyncio.timeout(self._command_timeout):
-                    _, response_body = await fut
-            except TimeoutError:
+                # Use ``asyncio.timeout`` over ``wait_for``: when the response Future
+                # is already resolved (FakeBleTransport delivers via ``call_soon``,
+                # real transports under fast proxies are similarly fast), ``wait_for``
+                # absorbs any pending ``Task.cancel()`` on its way out — leaving the
+                # caller looking cancelled-but-not-cancelled. ``asyncio.timeout``
+                # propagates cancellation cleanly through resolved futures.
+                try:
+                    async with asyncio.timeout(self._command_timeout):
+                        _, response_body = await fut
+                except TimeoutError:
+                    raise RatioBleConnectionError(
+                        f"timeout waiting for {classname} response (txn={txn})"
+                    ) from None
+            finally:
                 self._registry.cancel(txn)
-                raise RatioBleConnectionError(
-                    f"timeout waiting for {classname} response (txn={txn})"
-                ) from None
+                if fut.done() and not fut.cancelled():
+                    # Mark as retrieved: a drop during a failing write leaves an
+                    # exception here that nobody awaits.
+                    fut.exception()
         return response_body
 
     def _on_tx(self, data: bytes) -> None:

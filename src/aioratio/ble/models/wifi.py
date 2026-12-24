@@ -15,8 +15,8 @@ here is a **working hypothesis** based on field-name symmetry with
 ``configuredSsid`` — decoded permissively (``strict=False``) so older or
 different firmware that emits plain text doesn't crash the parse. The
 dataclasses below surface plain text via ``ssid`` and keep the raw wire form
-in ``ssid_raw``. ``WifiConnectRequest`` re-encodes the SSID on the way out so
-callers can pass plain text.
+in ``ssid_raw``. ``BleClient.wifi_connect`` base64-encodes both the SSID and
+the password on the way out so callers can pass plain text.
 
 WifiScan + WifiAccessPoint are paired: WifiScan returns the count, then the
 caller iterates ``WifiAccessPointRequest(index=i)`` to pull each AP.

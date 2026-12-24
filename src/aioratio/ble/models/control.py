@@ -15,12 +15,12 @@ from typing import Any, Self
 class ChargeControl(StrEnum):
     """Allowed values for ``ChargeControlRequest.control``.
 
-    Sourced from Inspiro firmware conventions; ``Start``/``Stop`` are the
-    pair the mobile app uses on the start/stop buttons.
+    Lowercase on the wire: ``ChargerOverviewRepository.java`` builds the
+    request with the literals ``"start"`` and ``"stop"``.
     """
 
-    START = "Start"
-    STOP = "Stop"
+    START = "start"
+    STOP = "stop"
 
 
 @dataclass(slots=True)
