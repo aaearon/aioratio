@@ -14,6 +14,7 @@ Token persistence is delegated to :class:`TokenStore`.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Any
@@ -27,6 +28,7 @@ from .exceptions import (
     RatioApiError,
     RatioAuthError,
     RatioConnectionError,
+    RatioError,
     RatioRateLimitError,
 )
 from .token_store import TokenBundle, TokenStore
@@ -34,6 +36,16 @@ from .token_store import TokenBundle, TokenStore
 _LOGGER = logging.getLogger(__name__)
 
 _DEVICE_NAME = "Home Assistant via aioratio"
+
+_THROTTLING_ERRORS = frozenset(
+    {
+        "TooManyRequestsException",
+        "LimitExceededException",
+        "TooManyFailedAttemptsException",
+        "ThrottlingException",
+    }
+)
+_MAX_ERROR_BODY = 200
 
 
 def _cognito_url(region: str) -> str:
@@ -125,15 +137,19 @@ class CognitoSrpAuth:
         async with self._lock:
             return await self._refresh_locked(bundle)
 
-    async def invalidate_access_token(self) -> None:
+    async def invalidate_access_token(self, rejected_token: str | None = None) -> None:
         """Force the next :meth:`get_access_token` call to refresh.
 
         Marks the persisted bundle as expired without otherwise mutating
         its contents. Cheap and safe to call from a 401 retry path.
+
+        Pass the access token the server rejected to leave the bundle alone
+        when another caller has already replaced that token; without it the
+        stored token is always invalidated.
         """
         async with self._lock:
             bundle = await self._token_store.load()
-            if bundle is not None:
+            if bundle is not None and rejected_token in (None, bundle.access_token):
                 bundle.expires_at = 0.0
                 await self._token_store.save(bundle)
 
@@ -150,6 +166,86 @@ class CognitoSrpAuth:
         device_group_key = getattr(existing, "device_group_key", None) if existing else None
         device_password = getattr(existing, "device_password", None) if existing else None
 
+        try:
+            resp, srp_username = await self._password_stage(device_key)
+        except RatioAuthError as err:
+            # Any other rejection is about the password: retrying would burn
+            # a second attempt towards Cognito's lockout.
+            if not device_key or err.code != "ResourceNotFoundException":
+                raise
+            _LOGGER.debug("stored device is unknown to Cognito; restarting login without it")
+            device_key = None
+            resp, srp_username = await self._password_stage(None)
+
+        # If a remembered device exists, Cognito returns DEVICE_SRP_AUTH next.
+        if device_key and resp.get("ChallengeName") == "DEVICE_SRP_AUTH":
+            try:
+                username = resp["ChallengeParameters"].get("USERNAME", srp_username)
+                auth_result = await self._device_stage(
+                    username, device_key, device_group_key, device_password
+                )
+            except RatioAuthError as err:
+                # The password was already accepted, so the device is at fault.
+                _LOGGER.debug("stored device rejected (%s); restarting login without it", err)
+                resp, _ = await self._password_stage(None)
+            else:
+                bundle = self._build_bundle(
+                    auth_result,
+                    device_key=device_key,
+                    device_group_key=device_group_key,
+                    device_password=device_password,
+                    fallback_refresh=existing.refresh_token if existing else None,
+                )
+                await self._token_store.save(bundle)
+                return bundle
+
+        # Otherwise expect AuthenticationResult and possibly NewDeviceMetadata.
+        if "AuthenticationResult" not in resp:
+            self._raise_unsupported(resp.get("ChallengeName"))
+        auth_result = resp["AuthenticationResult"]
+        new_dev = auth_result.get("NewDeviceMetadata") or {}
+        new_device_key = new_dev.get("DeviceKey")
+        new_device_group_key = new_dev.get("DeviceGroupKey")
+        new_device_password: str | None = None
+        if new_device_key and new_device_group_key:
+            verifier = _srp.generate_device_verifier(new_device_group_key, new_device_key)
+            new_device_password = verifier["password"]
+            # The login itself has succeeded: a failure to register the device
+            # must not cost the caller the tokens.
+            try:
+                await self._confirm_device(
+                    access_token=auth_result["AccessToken"],
+                    device_key=new_device_key,
+                    password_verifier=verifier["verifier_b64"],
+                    salt=verifier["salt_b64"],
+                )
+            except RatioError as err:
+                _LOGGER.debug("ConfirmDevice failed; continuing without a device: %s", err)
+                new_device_key = new_device_group_key = new_device_password = None
+            else:
+                try:
+                    await self._update_device_status(
+                        access_token=auth_result["AccessToken"],
+                        device_key=new_device_key,
+                    )
+                except RatioError as err:
+                    _LOGGER.debug("UpdateDeviceStatus failed; keeping the device: %s", err)
+
+        bundle = self._build_bundle(
+            auth_result,
+            device_key=new_device_key,
+            device_group_key=new_device_group_key,
+            device_password=new_device_password,
+        )
+        await self._token_store.save(bundle)
+        return bundle
+
+    async def _password_stage(self, device_key: str | None) -> tuple[dict[str, Any], str]:
+        """Run ``USER_SRP_AUTH`` up to the reply to ``PASSWORD_VERIFIER``.
+
+        Returns that reply and the username Cognito wants echoed back.
+        """
+        assert self._email is not None and self._password is not None
         user_srp = _srp.UserSrp()
         srp_a = user_srp.start()
 
@@ -184,80 +280,43 @@ class CognitoSrpAuth:
         }
         if device_key:
             responses["DEVICE_KEY"] = device_key
-        resp = await self._respond_to_challenge("PASSWORD_VERIFIER", responses)
+        return await self._respond_to_challenge("PASSWORD_VERIFIER", responses), srp_username
 
-        # If a remembered device exists, Cognito returns DEVICE_SRP_AUTH next.
-        if resp.get("ChallengeName") == "DEVICE_SRP_AUTH":
-            if not (device_key and device_group_key and device_password):
-                raise RatioAuthError("DEVICE_SRP_AUTH challenge issued but no stored device")
-            device_srp = _srp.DeviceSrp(device_group_key, device_key, device_password)
-            device_a = device_srp.start()
-            cp2 = resp["ChallengeParameters"]
-            username2 = cp2.get("USERNAME", srp_username)
-            resp2 = await self._respond_to_challenge(
-                "DEVICE_SRP_AUTH",
-                {
-                    "USERNAME": username2,
-                    "DEVICE_KEY": device_key,
-                    "SRP_A": device_a,
-                },
-            )
-            if resp2.get("ChallengeName") != "DEVICE_PASSWORD_VERIFIER":
-                self._raise_unsupported(resp2.get("ChallengeName"))
-            cp3 = resp2["ChallengeParameters"]
-            username3 = cp3.get("USERNAME", username2)
-            sig2, ts2 = device_srp.process_challenge(cp3["SRP_B"], cp3["SALT"], cp3["SECRET_BLOCK"])
-            resp3 = await self._respond_to_challenge(
-                "DEVICE_PASSWORD_VERIFIER",
-                {
-                    "USERNAME": username3,
-                    "PASSWORD_CLAIM_SECRET_BLOCK": cp3["SECRET_BLOCK"],
-                    "PASSWORD_CLAIM_SIGNATURE": sig2,
-                    "TIMESTAMP": ts2,
-                    "DEVICE_KEY": device_key,
-                },
-            )
-            auth_result = self._extract_auth_result(resp3)
-            bundle = self._build_bundle(
-                auth_result,
-                device_key=device_key,
-                device_group_key=device_group_key,
-                device_password=device_password,
-                fallback_refresh=existing.refresh_token if existing else None,
-            )
-            await self._token_store.save(bundle)
-            return bundle
-
-        # Otherwise expect AuthenticationResult and possibly NewDeviceMetadata.
-        if "AuthenticationResult" not in resp:
-            self._raise_unsupported(resp.get("ChallengeName"))
-        auth_result = resp["AuthenticationResult"]
-        new_dev = auth_result.get("NewDeviceMetadata") or {}
-        new_device_key = new_dev.get("DeviceKey")
-        new_device_group_key = new_dev.get("DeviceGroupKey")
-        new_device_password: str | None = None
-        if new_device_key and new_device_group_key:
-            verifier = _srp.generate_device_verifier(new_device_group_key, new_device_key)
-            new_device_password = verifier["password"]
-            await self._confirm_device(
-                access_token=auth_result["AccessToken"],
-                device_key=new_device_key,
-                password_verifier=verifier["verifier_b64"],
-                salt=verifier["salt_b64"],
-            )
-            await self._update_device_status(
-                access_token=auth_result["AccessToken"],
-                device_key=new_device_key,
-            )
-
-        bundle = self._build_bundle(
-            auth_result,
-            device_key=new_device_key,
-            device_group_key=new_device_group_key,
-            device_password=new_device_password,
+    async def _device_stage(
+        self,
+        username: str,
+        device_key: str,
+        device_group_key: str | None,
+        device_password: str | None,
+    ) -> dict[str, Any]:
+        """Answer the ``DEVICE_SRP_AUTH`` challenge; return the auth result."""
+        if not (device_group_key and device_password):
+            raise RatioAuthError("DEVICE_SRP_AUTH challenge issued but no stored device")
+        device_srp = _srp.DeviceSrp(device_group_key, device_key, device_password)
+        device_a = device_srp.start()
+        resp = await self._respond_to_challenge(
+            "DEVICE_SRP_AUTH",
+            {
+                "USERNAME": username,
+                "DEVICE_KEY": device_key,
+                "SRP_A": device_a,
+            },
         )
-        await self._token_store.save(bundle)
-        return bundle
+        if resp.get("ChallengeName") != "DEVICE_PASSWORD_VERIFIER":
+            self._raise_unsupported(resp.get("ChallengeName"))
+        cp = resp["ChallengeParameters"]
+        signature, ts = device_srp.process_challenge(cp["SRP_B"], cp["SALT"], cp["SECRET_BLOCK"])
+        resp = await self._respond_to_challenge(
+            "DEVICE_PASSWORD_VERIFIER",
+            {
+                "USERNAME": cp.get("USERNAME", username),
+                "PASSWORD_CLAIM_SECRET_BLOCK": cp["SECRET_BLOCK"],
+                "PASSWORD_CLAIM_SIGNATURE": signature,
+                "TIMESTAMP": ts,
+                "DEVICE_KEY": device_key,
+            },
+        )
+        return self._extract_auth_result(resp)
 
     async def _refresh_locked(self, bundle: TokenBundle) -> TokenBundle:
         if not bundle.refresh_token:
@@ -354,19 +413,27 @@ class CognitoSrpAuth:
                 timeout=aiohttp.ClientTimeout(total=self._timeout),
             ) as resp:
                 status = resp.status
-                text = await resp.text()
+                try:
+                    text = await resp.text()
+                except UnicodeDecodeError:
+                    text = "<undecodable body>"
         except aiohttp.ClientError as err:
             raise RatioConnectionError(str(err)) from err
         except TimeoutError as err:
             raise RatioConnectionError("request timed out") from err
 
         try:
-            import json
-
             data = json.loads(text) if text else {}
-        except ValueError as err:
-            raise RatioAuthError(f"invalid JSON from Cognito: {text!r}") from err
+        except ValueError:
+            data = None
 
+        if not isinstance(data, dict):
+            # A malformed success body may hold tokens, so never quote it.
+            detail = "malformed response body" if status < 400 else text[:_MAX_ERROR_BODY]
+            message = f"Cognito {status}: {detail}"
+            if status == 429:
+                raise RatioRateLimitError(message, status=status)
+            raise RatioApiError(message, status=status)
         if status >= 400 or "__type" in data:
             self._raise_cognito_error(data, status)
         return data
@@ -407,22 +474,21 @@ class CognitoSrpAuth:
 
     @staticmethod
     def _raise_cognito_error(data: dict[str, Any], status: int) -> None:
-        err_type = data.get("__type", "")
-        message = data.get("message") or data.get("Message") or err_type or "Cognito error"
-        short = err_type.rsplit("#", 1)[-1] if err_type else ""
-        if short in {
-            "NotAuthorizedException",
-            "UserNotFoundException",
-            "PasswordResetRequiredException",
-            "UserNotConfirmedException",
-            "InvalidParameterException",
-        }:
-            raise RatioAuthError(f"{short}: {message}")
-        if short == "TooManyRequestsException":
-            raise RatioRateLimitError(f"{short}: {message}")
+        code = str(data.get("__type") or "").rsplit("#", 1)[-1]
+        message = data.get("message") or data.get("Message") or code or "Cognito error"
+        if status == 429:
+            raise RatioRateLimitError(f"{code or 'Cognito 429'}: {message}", status=status)
         if status >= 500:
-            raise RatioApiError(f"Cognito {status}: {message}")
-        raise RatioAuthError(f"{short or 'CognitoError'}: {message}")
+            raise RatioApiError(f"Cognito {status}: {message}", status=status)
+        if code in _THROTTLING_ERRORS or (
+            code == "NotAuthorizedException"
+            and "password attempts exceeded" in str(message).lower()
+        ):
+            raise RatioRateLimitError(f"{code}: {message}", status=status)
+        # ForbiddenException is AWS WAF blocking the request, not the user.
+        if not code or code == "ForbiddenException":
+            raise RatioApiError(f"Cognito {status}: {message}", status=status)
+        raise RatioAuthError(f"{code}: {message}", status=status, code=code)
 
 
 __all__ = ["CognitoSrpAuth", "TokenBundle"]

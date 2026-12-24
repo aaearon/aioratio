@@ -285,7 +285,7 @@ class RatioClient:
             params={"id": "overview"},
         )
         if not isinstance(data, dict):
-            raise RatioAuthError("unexpected response for charger_overview")
+            raise RatioApiError("unexpected response for charger_overview")
         return ChargerOverview.from_dict(data)
 
     # ------------------------------------------------------------------

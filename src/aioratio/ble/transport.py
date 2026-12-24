@@ -24,8 +24,9 @@ is happening on.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
+from ..exceptions import RatioBleConnectionError
 from .const import RX_CHAR_UUID, TX_CHAR_UUID, VERSION_CHAR_UUID
 
 if TYPE_CHECKING:  # pragma: no cover — bleak is optional at runtime
@@ -76,7 +77,11 @@ class BleTransport(Protocol):
 
 
 class BleakBleTransport:
-    """Production transport. Connects via ``bleak_retry_connector`` for resilience."""
+    """Production transport. Connects via ``bleak_retry_connector`` for resilience.
+
+    ``connect_timeout`` limits each connection attempt, not the whole
+    ``connect()`` call. ``bleak_retry_connector`` also caps an attempt at 60 s.
+    """
 
     def __init__(
         self,
@@ -97,56 +102,109 @@ class BleakBleTransport:
         self._notify_active = False
 
     async def connect(self) -> None:
-        if self._client is None or not self._client.is_connected:
-            from bleak_retry_connector import (
-                BleakClientWithServiceCache,
-                establish_connection,
-            )
+        client = self._client
+        if client is None or not client.is_connected:
+            await self._release_dropped_client()
+            client = await self._establish()
+            self._client = client
+        if self._notify_active:
+            return
+        try:
+            await self._subscribe(client)
+            if not client.is_connected:
+                raise RatioBleConnectionError("link dropped while subscribing to notifications")
+        except BaseException:
+            # Includes cancellation: nobody else knows this link is open.
+            try:
+                await self.disconnect()
+            except Exception:  # the original error matters more
+                pass
+            raise
+        self._notify_active = True
 
-            self._client = await establish_connection(
-                BleakClientWithServiceCache,
-                self._device,
-                self._name,
-                max_attempts=self._max_attempts,
-                use_services_cache=True,
-                disconnected_callback=self._on_bleak_disconnect,
-            )
-        if not self._notify_active:
-            assert self._client is not None
-            await self._with_pair_retry(
-                lambda: self._client.start_notify(  # type: ignore[union-attr]
-                    TX_CHAR_UUID, self._on_notify
-                )
-            )
-            self._notify_active = True
+    async def _establish(self) -> BleakClient:
+        from bleak_retry_connector import (
+            BleakClientWithServiceCache,
+            establish_connection,
+        )
+
+        connect_timeout = self._connect_timeout
+
+        # ``establish_connection`` passes a hard-coded 20 s ``timeout`` to every
+        # ``client.connect()`` attempt and offers no parameter for it, but it
+        # does take the client class. Defined here, not at module level, so it
+        # derives from Home Assistant's patched class when there is one.
+        class _Client(BleakClientWithServiceCache):
+            async def connect(self, **kwargs: Any) -> None:
+                await super().connect(**{**kwargs, "timeout": connect_timeout})
+
+        return await establish_connection(
+            _Client,
+            self._device,
+            self._name,
+            max_attempts=self._max_attempts,
+            use_services_cache=True,
+            disconnected_callback=self._on_bleak_disconnect,
+        )
+
+    async def _subscribe(self, client: BleakClient) -> None:
+        def on_notify(_sender: object, data: bytearray) -> None:
+            # A late notification from a replaced client must not reach the
+            # connection that replaced it.
+            if client is self._client:
+                self._on_notify(_sender, data)
+
+        await self._with_pair_retry(lambda: client.start_notify(TX_CHAR_UUID, on_notify))
+
+    async def _release_dropped_client(self) -> None:
+        """Free a dropped client's resources (BlueZ: its D-Bus connection)."""
+        client, self._client = self._client, None
+        self._notify_active = False
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        except Exception:  # the link is already gone
+            pass
+        except BaseException:
+            # Cancelled mid-release: keep the client so it can be retried.
+            self._client = client
+            raise
 
     async def disconnect(self) -> None:
-        if self._notify_active and self._client is not None:
-            try:
-                await self._client.stop_notify(TX_CHAR_UUID)
-            except Exception:  # noqa: BLE001
-                # already torn down — fall through to disconnect
-                pass
-            self._notify_active = False
-        if self._client is not None and self._client.is_connected:
-            await self._client.disconnect()
+        client = self._client
+        if client is None:
+            return
+        try:
+            if self._notify_active:
+                self._notify_active = False
+                try:
+                    await client.stop_notify(TX_CHAR_UUID)
+                except Exception:  # noqa: BLE001
+                    # already torn down — fall through to disconnect
+                    pass
+        finally:
+            # Even when the link is already down: bleak frees its own resources
+            # (BlueZ: the D-Bus connection) only here.
+            await client.disconnect()
+        # Reached only on success, so an interrupted disconnect can be retried.
+        if self._client is client:
+            self._client = None
 
     async def read_version(self) -> int:
-        assert self._client is not None
-        raw = await self._with_pair_retry(
-            lambda: self._client.read_gatt_char(VERSION_CHAR_UUID)  # type: ignore[union-attr]
-        )
+        client = self._client
+        assert client is not None
+        raw = await self._with_pair_retry(lambda: client.read_gatt_char(VERSION_CHAR_UUID))
         data = bytes(raw)
         if not data:
             raise ValueError("Version characteristic read returned empty payload")
         return data[0]
 
     async def write_rx(self, payload: bytes) -> None:
-        assert self._client is not None
+        client = self._client
+        assert client is not None
         await self._with_pair_retry(
-            lambda: self._client.write_gatt_char(  # type: ignore[union-attr]
-                RX_CHAR_UUID, payload, response=False
-            )
+            lambda: client.write_gatt_char(RX_CHAR_UUID, payload, response=False)
         )
 
     async def _with_pair_retry(self, op: Callable[[], Awaitable[T]]) -> T:
@@ -161,13 +219,14 @@ class BleakBleTransport:
         lacks the PAIRING feature flag, ``BleakError`` if the charger rejects
         SMP) are propagated unchanged — caller decides how to surface them.
         """
+        client = self._client
         try:
             return await op()
         except Exception as exc:  # noqa: BLE001 — wide net, narrowed by marker check
             if not _looks_like_bond_required(exc):
                 raise
-        assert self._client is not None
-        await self._client.pair()
+        assert client is not None
+        await client.pair()
         return await op()
 
     def set_tx_callback(self, cb: TxCallback) -> None:
@@ -181,7 +240,12 @@ class BleakBleTransport:
         if cb is not None:
             cb(bytes(data))
 
-    def _on_bleak_disconnect(self, _client: BleakClient) -> None:
+    def _on_bleak_disconnect(self, client: BleakClient) -> None:
+        # Failed attempts inside ``establish_connection`` and clients that have
+        # since been replaced report here too; neither is the current link.
+        if client is not self._client:
+            return
+        self._notify_active = False
         # Strip the BleakClient arg — our public callback shape is no-arg so it
         # matches the protocol regardless of underlying backend.
         cb = self._disconnected_cb

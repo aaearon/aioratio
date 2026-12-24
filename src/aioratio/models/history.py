@@ -19,6 +19,11 @@ def _required(data: dict[str, Any], key: str) -> Any:
     return data[key]
 
 
+def _int_or_zero(value: Any) -> int:
+    """``int(value)``, treating an explicit ``null`` like a missing key."""
+    return 0 if value is None else int(value)
+
+
 @dataclass(slots=True)
 class TimeData:
     """Begin/end marker for a session.
@@ -33,7 +38,7 @@ class TimeData:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         return cls(
-            time=int(data.get("time", 0)),
+            time=_int_or_zero(data.get("time")),
             type=data.get("type"),
             user_uuid=data.get("userUuid"),
         )
@@ -50,7 +55,7 @@ class Session:
     """
 
     session_id: str
-    charger_serial_number: str
+    charger_serial_number: str | None
     total_charging_energy: int
     begin: TimeData | None = None
     end: TimeData | None = None
@@ -64,8 +69,8 @@ class Session:
         v = data.get("vehicle")
         return cls(
             session_id=_required(data, "sessionId"),
-            charger_serial_number=_required(data, "chargerSerialNumber"),
-            total_charging_energy=int(data.get("totalChargingEnergy", 0)),
+            charger_serial_number=data.get("chargerSerialNumber"),
+            total_charging_energy=_int_or_zero(data.get("totalChargingEnergy")),
             begin=TimeData.from_dict(b) if isinstance(b, dict) else None,
             end=TimeData.from_dict(e) if isinstance(e, dict) else None,
             user_id=data.get("userId"),

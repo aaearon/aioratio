@@ -602,7 +602,7 @@ class _FakeAuth(CognitoSrpAuth):
         self.calls += 1
         return self.token
 
-    async def invalidate_access_token(self) -> None:
+    async def invalidate_access_token(self, rejected_token: str | None = None) -> None:
         bundle = await self._token_store.load()
         if bundle is not None:
             bundle.expires_at = 0.0
@@ -1223,3 +1223,20 @@ async def test_set_user_settings_accepts_sparse_update_model(client_with_fake_tr
     assert set(body) == {"transactionId", "userSettings"}
     assert re.fullmatch(r"[0-9a-f]{16}", body["transactionId"])
     assert body["userSettings"] == {"maximumChargingCurrent": 16}
+
+
+async def test_set_charge_schedule_unknown_day_sends_nothing(client_with_fake_transport):
+    """An unrecognised day must not PUT seven empty days over the stored plan."""
+    client, fake = client_with_fake_transport
+    update = ChargeScheduleUpdate(slots=[ScheduleSlot(start="22:00", end="06:00", days=["Tues"])])
+    with pytest.raises(ValueError, match="'Tues'"):
+        await client.set_charge_schedule("S1", update)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("response", [None, [], "", "oops"])
+async def test_charger_overview_bad_response_raises_api_error(client_with_fake_transport, response):
+    client, fake = client_with_fake_transport
+    fake.queue(response)
+    with pytest.raises(RatioApiError, match="charger_overview"):
+        await client.charger_overview("S1")

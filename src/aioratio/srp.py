@@ -58,6 +58,10 @@ DEVICE_PASSWORD_BYTES: int = 40
 DEVICE_SALT_BYTES: int = 16
 SRP_PRIVATE_BITS: int = 256
 
+# English names for the timestamp; ``strftime`` would follow ``LC_TIME``.
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
 
 def int_to_padded_bytes(x: int, length: int = N_LEN) -> bytes:
     """Big-endian, left-zero-padded fixed-length byte representation of ``x``."""
@@ -162,7 +166,10 @@ def format_timestamp(t: time.struct_time | None = None) -> str:
     """
     if t is None:
         t = time.gmtime()
-    return time.strftime("%a %b ", t) + str(t.tm_mday) + time.strftime(" %H:%M:%S UTC %Y", t)
+    return (
+        f"{_WEEKDAYS[t.tm_wday]} {_MONTHS[t.tm_mon - 1]} {t.tm_mday} "
+        f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} UTC {t.tm_year}"
+    )
 
 
 def compute_signature(

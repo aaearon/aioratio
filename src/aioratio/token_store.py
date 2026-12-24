@@ -96,7 +96,7 @@ class JsonFileTokenStore(TokenStore):
         self._path = os.fspath(path)
         self._lock = asyncio.Lock()
 
-    def _read(self) -> dict[str, Any]:
+    def _read(self) -> Any:
         with open(self._path, encoding="utf-8") as f:
             return json.load(f)
 
@@ -142,6 +142,8 @@ class JsonFileTokenStore(TokenStore):
                 data = await asyncio.to_thread(self._read)
             except (OSError, json.JSONDecodeError, ValueError) as exc:
                 raise RatioError(f"Failed to load token file {self._path}") from exc
+            if not isinstance(data, dict):
+                raise RatioError(f"Malformed token data in {self._path}")
             try:
                 return TokenBundle.from_dict(data)
             except (TypeError, KeyError) as exc:

@@ -99,7 +99,7 @@ class _CloudTransport:
                     raise RatioAuthError("authentication rejected after refresh")
                 retried = True
                 _LOGGER.debug("%s %s got 401; invalidating and retrying", method_upper, path)
-                await self._auth.invalidate_access_token()
+                await self._auth.invalidate_access_token(access_token)
                 continue
 
             if status == 429:
