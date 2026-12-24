@@ -6,10 +6,11 @@
 
 ### Fixed
 
-- **Permanent login lockout.** When Cognito no longer knew the stored device,
-  every login failed until the token store was deleted. The login now restarts
-  once without device metadata, as the app does. Rejected passwords are not
-  retried.
+- If Cognito rejects the stored device, the login restarts once without device
+  metadata, as the app does, instead of failing until the token store is deleted.
+  Rejected passwords are not retried. This is a safeguard: on 2026-12-24 the live
+  user pool had device tracking disabled and ignored unknown devices, so the
+  failure could not occur then. It has only been tested against a fake Cognito.
 - Cognito outages, throttling, WAF blocks and malformed responses raised
   `RatioAuthError`, prompting users for new credentials, and a failed refresh
   triggered a password login. They now raise `RatioApiError` or

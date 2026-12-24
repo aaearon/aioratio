@@ -10,7 +10,7 @@ Async Python client for the [Ratio](https://www.ratio-electric.com/) EV Charging
 
 A standalone, async, dependency-light Python client for the cloud API behind
 the official Ratio EV Charging mobile app. Authenticates via AWS Cognito
-(USER_SRP_AUTH + DEVICE_SRP_AUTH), persists device and refresh tokens,
+(USER_SRP_AUTH, plus DEVICE_SRP_AUTH when device tracking is on), persists tokens,
 exposes typed dataclass models for chargers, sessions, settings, and
 vehicles. Designed to be embedded in Home Assistant integrations or used
 directly from scripts.
@@ -54,9 +54,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The token store persists access/refresh tokens **and** Cognito device
-metadata (DeviceKey, DeviceGroupKey, DevicePassword) so subsequent runs
-go through the DEVICE_SRP_AUTH fast path without re-prompting.
+The token store persists the access and refresh tokens, so subsequent runs
+refresh instead of logging in again. It also stores Cognito device metadata
+(DeviceKey, DeviceGroupKey, DevicePassword) when Cognito issues it, which it
+currently does not (see [Cognito specifics](#cognito-specifics-notes-for-maintainers-and-llms)).
 
 ## Public API
 
@@ -270,9 +271,10 @@ The Ratio user pool uses `USER_SRP_AUTH` with no client secret. Pool `eu-west-1_
 
 Confirmed-live behaviours:
 
-- First login flow: `InitiateAuth(USER_SRP_AUTH)` → `RespondToAuthChallenge(PASSWORD_VERIFIER)` → tokens + `NewDeviceMetadata` → `ConfirmDevice` (with our generated device verifier) → `UpdateDeviceStatus(remembered)`.
-- Subsequent login on a remembered device: PASSWORD_VERIFIER → `DEVICE_SRP_AUTH` → `DEVICE_PASSWORD_VERIFIER` → tokens.
-- If Cognito has forgotten the stored device, or rejects it during the device stage, the login restarts once without device metadata and registers a new device. A rejected password is never retried.
+- **Device tracking is off in the pool (checked 2026-12-24).** `ListDevices` answers `InvalidUserPoolConfigurationException: Device tracking not currently enabled for this pool.` Every login is `InitiateAuth(USER_SRP_AUTH)` → `RespondToAuthChallenge(PASSWORD_VERIFIER)` → tokens, with no `NewDeviceMetadata`. An unknown `DEVICE_KEY` left in a token store is ignored, both on login and on refresh.
+- When tracking was on, a first login also returned `NewDeviceMetadata` → `ConfirmDevice` (with our generated device verifier) → `UpdateDeviceStatus(remembered)`, and later logins went PASSWORD_VERIFIER → `DEVICE_SRP_AUTH` → `DEVICE_PASSWORD_VERIFIER` → tokens. The code still supports this in case it is turned back on.
+- If Cognito rejects the stored device, the login restarts once without device metadata. A rejected password is never retried. Tested against a fake Cognito only.
+- The REST API answers an expired, malformed or missing access token with 401, which triggers the refresh and retry. A well-formed token with an invalid signature gets 403 `Access Denied`, which does not.
 - `REFRESH_TOKEN_AUTH` does **not** rotate the refresh token (server keeps the existing one; library handles either case).
 - `compute_x` uses the format `poolName + username + ":" + password` (no colon between pool and user). All `salt`, `verifier`, `A`, `B`, `u`, `S` use Java `BigInteger.toByteArray` byte semantics, not fixed-length padding.
 - `start-charge` requires `startCommandParameters` to always be present in the body (empty object is accepted; missing object is not).
